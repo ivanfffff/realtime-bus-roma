@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Bus ATAC Realtime</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  html, body, #map { height: 100%; margin: 0; }
+  .panel {
+    position: absolute; z-index: 999; right: 10px; top: 10px;
+    background: rgba(255,255,255,.95); padding: .75rem .9rem; border-radius: .75rem;
+    font: 14px/1.2 system-ui, -apple-system, Segoe UI, Roboto, Arial;
+    box-shadow: 0 4px 16px rgba(0,0,0,.12);
+    min-width: 260px;
+  }
+  .row { margin-bottom: .4rem }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; background:#eee; }
+  .dot { width:10px; height:10px; border-radius:999px; display:inline-block; margin-right:4px; }
+  .dot.early{background:#3b82f6} .dot.on{background:#22c55e} .dot.slight{background:#f59e0b}
+  .dot.med{background:#fb923c} .dot.late{background:#ef4444} .dot.nd{background:#9ca3af}
+  .route-label{display:inline-block; padding:2px 6px; border-radius:6px; background:#f3f4f6; font-weight:600}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="panel">
+  <div class="row"><strong>ATAC (Roma)</strong> <span id="romeCount" class="badge">–</span></div>
+  <div class="row">
+    <label for="routeSelect">Filtro per linea:</label>
+    <select id="routeSelect" style="width:100%;padding:.25rem">
+      <option value="">Tutte le linee</option>
+    </select>
+  </div>
+  <div class="row">
+    <label for="routeQuick">oppure short name:</label>
+    <input id="routeQuick" style="width:100%;padding:.25rem" placeholder="es. 64">
+  </div>
+  <div class="row">
+    <label><input type="checkbox" id="toggleRoutes"> Mostra tracciato della corsa selezionata</label>
+  </div>
+  <div class="row">
+    <button id="fitBtn" style="width:100%">Centra su Roma</button>
+  </div>
+  <div class="row">
+    <span class="dot early"></span>anticipo •
+    <span class="dot on"></span>puntuale •
+    <span class="dot slight"></span>+1–3 •
+    <span class="dot med"></span>+3–10 •
+    <span class="dot late"></span>>10 •
+    <span class="dot nd"></span>n/d
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map = L.map("map").setView([41.8933, 12.4829], 12);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: "&copy; OpenStreetMap"
+}).addTo(map);
+
+const romeLayer = L.layerGroup().addTo(map);
+let currentShapeLayer = null;
+let filter = { routeId: "", routeShort: "" };
+
+function iconByDelay(cls, colorHex) {
+  const c = cls==="early"?"#3b82f6":cls==="on"?"#22c55e":cls==="slight"?"#f59e0b":
+            cls==="med"?"#fb923c":cls==="late"?"#ef4444":(colorHex||"#1d4ed8");
+  const svg = encodeURIComponent(
+`<svg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'>
+  <circle cx='14' cy='14' r='11' fill='${c}' fill-opacity='0.15'/>
+  <path d='M14 5 L18 14 L14 13 L10 14 Z' fill='${c}' />
+</svg>`);
+  return L.icon({ iconUrl:`data:image/svg+xml;utf8,${svg}`, iconSize:[28,28], iconAnchor:[14,14] });
+}
+
+function fmtDelay(sec) {
+  if (sec == null) return "n/d";
+  const sign = sec < 0 ? "-" : "+";
+  const abs = Math.abs(sec);
+  const m = Math.floor(abs / 60);
+  const r = abs % 60;
+  return `${sign}${m}′${String(r).padStart(2,"0")}″`;
+}
+
+async function loadActiveRoutes() {
+  try {
+    const r = await fetch("/api/rome/routes");
+    if (!r.ok) return;
+    const routes = await r.json();
+    const sel = document.getElementById("routeSelect");
+    sel.innerHTML = '<option value="">Tutte le linee</option>';
+    for (const rt of routes) {
+      const label = rt.shortName ? `${rt.shortName} — ${rt.longName||""}`.trim() : (rt.routeId || "s/conto");
+      const opt = document.createElement("option");
+      opt.value = rt.routeId || "";
+      opt.textContent = `${label} (${rt.count})`;
+      if (rt.color) opt.style.color = rt.color;
+      sel.appendChild(opt);
+    }
+  } catch(e) { console.error(e); }
+}
+
+async function loadRome() {
+  const params = new URLSearchParams();
+  if (filter.routeId) params.set("routeId", filter.routeId);
+  if (filter.routeShort) params.set("routeShort", filter.routeShort);
+  const r = await fetch(`/api/rome/vehicles?${params.toString()}`);
+  if (!r.ok) throw new Error("Roma feed error");
+  const gj = await r.json();
+  romeLayer.clearLayers();
+
+  gj.features.forEach(f => {
+    const [lng, lat] = f.geometry.coordinates;
+    const p = f.properties;
+    const m = L.marker([lat, lng], { icon: iconByDelay(p.delayClass, p.routeColor) });
+    const routeLabel = p.routeShortName
+      ? `<span class="route-label" ${p.routeColor?`style="border:1px solid ${p.routeColor}; color:${p.routeColor}"`:""}>${p.routeShortName}</span>`
+      : (p.routeId ?? "-");
+    m.bindPopup(`
+      <div style="min-width:220px">
+        <b>ATAC</b> ${routeLabel}<br/>
+        Trip: ${p.tripId ?? "-"}<br/>
+        Ritardo: <b>${p.delayLabel}</b> (${fmtDelay(p.delaySeconds)})<br/>
+        Velocità: ${p.speedKmh ?? "-"} km/h<br/>
+        ${p.shapeId ? `<div style="margin-top:6px"><button id="shape-${p.shapeId}" data-shape="${p.shapeId}">Mostra tracciato</button></div>` : ""}
+      </div>
+    `);
+    m.on("popupopen", () => {
+      const btn = document.getElementById(`shape-${p.shapeId}`);
+      if (!btn) return;
+      btn.addEventListener("click", async () => {
+        const showRoute = document.getElementById("toggleRoutes").checked;
+        if (!showRoute) return;
+        if (currentShapeLayer) { map.removeLayer(currentShapeLayer); currentShapeLayer = null; }
+        const sr = await fetch(`/api/rome/shape/${p.shapeId}`);
+        if (!sr.ok) return;
+        const shape = await sr.json();
+        currentShapeLayer = L.geoJSON(shape, { weight: 4, opacity: 0.9 }).addTo(map);
+        const coords = shape.geometry.coordinates.map(([x,y]) => [y,x]);
+        map.fitBounds(coords);
+      });
+    });
+    m.addTo(romeLayer);
+  });
+  document.getElementById("romeCount").textContent = gj.features.length;
+}
+
+async function refreshAll() {
+  try { await loadRome(); } catch(e){ console.error(e); }
+}
+
+document.getElementById("fitBtn").addEventListener("click", () => {
+  map.setView([41.8933, 12.4829], 12);
+  if (currentShapeLayer) { map.removeLayer(currentShapeLayer); currentShapeLayer = null; }
+});
+document.getElementById("routeSelect").addEventListener("change", (e) => {
+  filter.routeId = e.target.value || "";
+  filter.routeShort = "";
+  document.getElementById("routeQuick").value = "";
+  refreshAll();
+});
+document.getElementById("routeQuick").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    filter.routeShort = e.target.value.trim();
+    filter.routeId = "";
+    document.getElementById("routeSelect").value = "";
+    refreshAll();
+  }
+});
+
+loadActiveRoutes();
+setInterval(loadActiveRoutes, 60000);
+refreshAll();
+setInterval(refreshAll, 10000);
+</script>
+</body>
+</html>
